@@ -42,23 +42,21 @@ struct PlexConfig {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Track {
-    pub rating_key: Option<String>,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub user_rating: Option<u8>,
+struct Track {
+    rating_key: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+    user_rating: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Playlist {
-    pub name: String,
-    pub rating_key: Option<String>,
+struct Playlist {
+    name: String,
+    rating_key: Option<String>,
 }
 
-pub type PlexPlaylist = Playlist;
-
-pub trait PlexTrackKey {
+trait PlexTrackKey {
     fn plex_track_key(&self) -> Option<String>;
     fn plex_track_title(&self) -> Option<String>;
 }
@@ -123,7 +121,7 @@ impl PlexTrackKey for &String {
     }
 }
 
-pub trait PlexPlaylistKey {
+trait PlexPlaylistKey {
     fn plex_playlist_key(&self) -> Option<String>;
     fn plex_playlist_name(&self) -> Option<String>;
 }
@@ -479,7 +477,7 @@ fn playlist_membership(
     Ok((false, None))
 }
 
-pub fn get_playlist_membership(
+fn get_playlist_membership(
     track: impl PlexTrackKey,
     playlist: impl PlexPlaylistKey,
 ) -> Result<bool, String> {
@@ -500,7 +498,7 @@ pub fn get_playlist_membership(
     Ok(included)
 }
 
-pub fn toggle_playlist_membership(
+fn toggle_playlist_membership(
     track: impl PlexTrackKey,
     playlist: impl PlexPlaylistKey,
 ) -> Result<bool, String> {
@@ -559,7 +557,7 @@ pub fn toggle_playlist_membership(
     }
 }
 
-pub fn get_star_rating(track: impl PlexTrackKey) -> Result<Option<u8>, String> {
+fn get_star_rating(track: impl PlexTrackKey) -> Result<Option<u8>, String> {
     let config = load_plex_config();
     let track_key = track
         .plex_track_key()
@@ -584,7 +582,7 @@ pub fn get_star_rating(track: impl PlexTrackKey) -> Result<Option<u8>, String> {
         }))
 }
 
-pub fn set_star_rating(track: impl PlexTrackKey, rating: u8) -> Result<(), String> {
+fn set_star_rating(track: impl PlexTrackKey, rating: u8) -> Result<(), String> {
     let config = load_plex_config();
     let track_key = track
         .plex_track_key()
@@ -602,7 +600,7 @@ pub fn set_star_rating(track: impl PlexTrackKey, rating: u8) -> Result<(), Strin
     Ok(())
 }
 
-pub fn get_current_track() -> Result<Option<Track>, String> {
+fn get_current_track() -> Result<Option<Track>, String> {
     let config = load_plex_config();
     let sessions = plex_get_json(&config, "/status/sessions")?;
 
@@ -624,7 +622,7 @@ pub fn get_current_track() -> Result<Option<Track>, String> {
     Ok(None)
 }
 
-pub fn get_playlists() -> Result<Vec<Playlist>, String> {
+fn get_playlists() -> Result<Vec<Playlist>, String> {
     let config = load_plex_config();
     let playlists = plex_get_json(&config, "/playlists?playlistType=audio")?;
     let mut result = Vec::new();
