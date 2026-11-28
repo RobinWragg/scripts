@@ -1,5 +1,5 @@
 use tao::event_loop::{ControlFlow, EventLoop};
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tao::platform::macos::EventLoopExtMacOS;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
 
@@ -651,7 +651,6 @@ const QUIT_ITEM_ID: &str = "quit";
 
 fn main() {
     let mut event_loop = EventLoop::new();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
     event_loop.set_dock_visibility(false);
 
     let song_item = MenuItem::with_id("song", "Song: none", false, None);

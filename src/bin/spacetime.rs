@@ -10,7 +10,7 @@ use objc2_app_kit::{NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification};
 use objc2_foundation::NSNotification;
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoop};
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tao::platform::macos::EventLoopExtMacOS;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
 use vigilia_platform::LidState;
@@ -164,7 +164,6 @@ fn main() {
     });
 
     let mut event_loop = EventLoop::new();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
     event_loop.set_dock_visibility(false);
 
     let notification_state = Arc::clone(&state);
