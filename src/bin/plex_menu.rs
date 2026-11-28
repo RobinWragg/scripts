@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use block2::RcBlock;
@@ -516,7 +516,7 @@ fn refresh_menu_contents(
     three_star_item: &CheckMenuItem,
     five_star_item: &CheckMenuItem,
     playlists_item: &MenuItem,
-    playlist_membership_items: &mut Vec<MenuItem>,
+    playlist_membership_items: &mut Vec<CheckMenuItem>,
     playback: &PlaybackState,
 ) {
     if let Some(track) = &playback.track {
@@ -587,17 +587,7 @@ fn rating_after_update(rating: i16) -> Option<u8> {
 fn playlist_menu_lines(playlists: &[PlaylistMembership]) -> Vec<String> {
     playlists
         .iter()
-        .map(|playlist| {
-            format!(
-                "{}: {}",
-                playlist.name,
-                if playlist.included {
-                    "Added"
-                } else {
-                    "Removed"
-                }
-            )
-        })
+        .map(|playlist| playlist.name.clone())
         .collect()
 }
 
@@ -630,7 +620,7 @@ fn playlist_should_show_laptop_symbol(name: &str) -> bool {
 fn update_playlist_menu(
     menu: &Menu,
     header: &MenuItem,
-    membership_items: &mut Vec<MenuItem>,
+    membership_items: &mut Vec<CheckMenuItem>,
     playlists: &[PlaylistMembership],
 ) {
     for item in membership_items.iter() {
@@ -648,10 +638,14 @@ fn update_playlist_menu(
     for (index, line) in lines.iter().enumerate() {
         let playlist = &playlists[index];
         let item = match &playlist.playlist_rating_key {
-            Some(rating_key) => {
-                MenuItem::with_id(format!("playlist-toggle:{rating_key}"), line, true, None)
-            }
-            None => MenuItem::new(line, false, None),
+            Some(rating_key) => CheckMenuItem::with_id(
+                format!("playlist-toggle:{rating_key}"),
+                line,
+                true,
+                playlist.included,
+                None,
+            ),
+            None => CheckMenuItem::new(line, false, playlist.included, None),
         };
         let position = 11 + index;
         if let Err(error) = menu.insert(&item, position) {
@@ -762,41 +756,6 @@ fn truncate_to_menu_bar_width(value: &str) -> String {
     truncate_by_width(value, MENU_BAR_TITLE_MAX_WIDTH, menu_bar_text_width)
 }
 
-fn print_text_diagnostics(label: &str, value: &str) {
-    let suspicious_characters: Vec<String> = value
-        .chars()
-        .filter(|character| {
-            character.is_control()
-                || matches!(character, '\u{fffd}')
-                || (*character as u32) == 0x2028
-                || (*character as u32) == 0x2029
-                || (*character as u32) == 0x202a
-                || (*character as u32) == 0x202b
-                || (*character as u32) == 0x202c
-                || (*character as u32) == 0x202d
-                || (*character as u32) == 0x202e
-                || (*character as u32) == 0x2066
-                || (*character as u32) == 0x2067
-                || (*character as u32) == 0x2068
-                || (*character as u32) == 0x2069
-        })
-        .map(|character| format!("U+{:04X}", character as u32))
-        .collect();
-    let byte_hex: String = value
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<String>>()
-        .join(" ");
-
-    println!(
-        "[plex_menu] {label}: debug={value:?}, chars={}, bytes={}, suspicious_chars={:?}, byte_hex={byte_hex}",
-        value.chars().count(),
-        value.len(),
-        suspicious_characters,
-    );
-}
-
 fn main() {
     let state = Arc::new(Mutex::new(PlaybackState {
         status: "Connecting".to_owned(),
@@ -819,9 +778,6 @@ fn main() {
                     playback.status, playback.track
                 );
                 if let Some(track) = &playback.track {
-                    print_text_diagnostics("active title", &track.title);
-                    print_text_diagnostics("active artist", &track.artist);
-                    print_text_diagnostics("active album", &track.album);
                     println!(
                         "[plex_menu] active track fields: rating_key={:?}, user_rating={:?}",
                         track.rating_key, track.user_rating
@@ -834,7 +790,6 @@ fn main() {
                             playlist.included,
                             playlist.playlist_item_id
                         );
-                        print_text_diagnostics("playlist name", &playlist.name);
                     }
                 } else {
                     println!("[plex_menu] no active track");
@@ -861,7 +816,7 @@ fn main() {
     let five_star_item = CheckMenuItem::with_id("rating:10", "★★★★★", false, false, None);
     let playlists_item = MenuItem::with_id("playlists", "Playlists: none", false, None);
     let quit_item = MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None);
-    let mut playlist_membership_items = Vec::<MenuItem>::new();
+    let mut playlist_membership_items = Vec::<CheckMenuItem>::new();
 
     let menu = Menu::new();
     menu.append_items(&[
@@ -1064,7 +1019,6 @@ fn main() {
                     &playback,
                 );
                 let menu_bar_title = menu_bar_title(&playback);
-                print_text_diagnostics("menu bar title before set_title", &menu_bar_title);
                 tray.set_title(Some(menu_bar_title));
                 let tooltip = match &playback.track {
                     Some(track) => format!(
@@ -1259,10 +1213,7 @@ export PLEX_EXTRA=value
 
         assert_eq!(
             playlist_menu_lines(&playlists),
-            vec![
-                "Favorites: Added".to_owned(),
-                "Road Trip: Removed".to_owned()
-            ]
+            vec!["Favorites".to_owned(), "Road Trip".to_owned()]
         );
         assert!(playlist_menu_lines(&[]).is_empty());
     }
