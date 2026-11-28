@@ -647,6 +647,8 @@ pub fn get_playlists() -> Result<Vec<Playlist>, String> {
     Ok(result)
 }
 
+const QUIT_ITEM_ID: &str = "quit";
+
 fn main() {
     let mut event_loop = EventLoop::new();
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
@@ -661,7 +663,7 @@ fn main() {
     let three_star_item = CheckMenuItem::with_id("rating:three", "★★★", true, false, None);
     let five_star_item = CheckMenuItem::with_id("rating:five", "★★★★★", true, false, None);
     let playlists_item = MenuItem::with_id("playlists", "Playlists: none", false, None);
-    let quit_item = MenuItem::with_id("quit", "Quit", true, None);
+    let quit_item = MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None);
 
     let menu = Menu::new();
     menu.append_items(&[
@@ -683,13 +685,26 @@ fn main() {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_title("Plex")
+        .with_title(">Plex")
         .with_tooltip("Plex Menu")
         .build()
         .expect("failed to create the macOS menu bar item");
 
     event_loop.run(move |_event, _event_loop, control_flow| {
-        let _ = &tray;
-        *control_flow = ControlFlow::Wait;
+        while let Ok(menu_event) = MenuEvent::receiver().try_recv() {
+            match menu_event.id().as_ref() {
+                QUIT_ITEM_ID => {
+                    *control_flow = ControlFlow::Exit;
+                }
+                rating_id if rating_id.starts_with("rating:") => {
+                    unrated_item.set_checked(true);
+                    one_star_item.set_checked(true);
+                    three_star_item.set_checked(true);
+                    five_star_item.set_checked(true);
+                }
+                playlist_id if playlist_id.starts_with("playlist-toggle:") => {}
+                _ => {}
+            }
+        }
     });
 }
