@@ -228,10 +228,17 @@ fn plex_request(config: &PlexConfig, path: &str, method: &str) -> Result<Vec<u8>
                 Ok(data.len())
             })
             .map_err(|error| error.to_string())?;
-        transfer.perform().map_err(|error| error.to_string())?;
+        if let Err(error) = transfer.perform() {
+            println!("[plex_menu] request failed: method={method}, path={path:?}, error={error}");
+            return Err(error.to_string());
+        }
     }
 
     let status = easy.response_code().map_err(|error| error.to_string())?;
+    println!(
+        "[plex_menu] {method} completed: path={path:?}, http_status={status}, response_bytes={}",
+        response.len(),
+    );
     if !(200..300).contains(&status) {
         return Err(format!("Plex returned HTTP {status}"));
     }
@@ -769,7 +776,14 @@ fn main() {
         let mut previous_status: Option<String> = None;
         let mut previous_track: Option<Track> = None;
         while !worker_stop.load(Ordering::Relaxed) {
+            let poll_started = Instant::now();
             let playback = poll_playback(&load_plex_config());
+            let poll_elapsed = poll_started.elapsed();
+            println!(
+                "[plex_menu] poll work completed (scheduled sleep excluded): elapsed={:?}, elapsed_ms={:.1}",
+                poll_elapsed,
+                poll_elapsed.as_secs_f64() * 1000.0,
+            );
             let changed = previous_status.as_deref() != Some(playback.status.as_str())
                 || previous_track.as_ref() != playback.track.as_ref();
             if changed {
