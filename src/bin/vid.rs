@@ -1,5 +1,6 @@
 use chrono::DateTime;
 use curl;
+use scripts::{probe_audio_metadata, remux_audio_to_video, AudioMetadata};
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 use std::error::Error;
@@ -486,13 +487,6 @@ struct PodcastEpisode {
     published_timestamp: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default)]
-struct AudioMetadata {
-    artist: Option<String>,
-    album: Option<String>,
-    title: Option<String>,
-}
-
 fn load_podcast_feed_urls() -> AppResult<Vec<String>> {
     let path = podcasts_channels_list_path();
     if !path.exists() {
@@ -667,71 +661,19 @@ fn download_podcast_episode(
     let output_filename = podcast_output_filename(&artist, &title);
     let output_path = download_root.join(output_filename);
 
-    let has_artwork = probe_attached_artwork(&source_path).unwrap_or(false);
-    let mut ffmpeg = Command::new("ffmpeg");
-    ffmpeg.arg("-y").arg("-v").arg("error");
+    let remux_metadata = AudioMetadata {
+        artist: Some(artist),
+        album: Some(album),
+        title: Some(title),
+    };
 
-    if has_artwork {
-        ffmpeg
-            .arg("-i")
-            .arg(&source_path)
-            .arg("-map")
-            .arg("0:a:0")
-            .arg("-map")
-            .arg("0:v:0")
-            .arg("-map_metadata")
-            .arg("0")
-            .arg("-c")
-            .arg("copy")
-            .arg("-disposition:v:0")
-            .arg("attached_pic");
-    } else {
-        ffmpeg
-            .arg("-f")
-            .arg("lavfi")
-            .arg("-i")
-            .arg("color=c=black:s=320x180:r=1")
-            .arg("-i")
-            .arg(&source_path)
-            .arg("-map")
-            .arg("1:a:0")
-            .arg("-map")
-            .arg("0:v:0")
-            .arg("-map_metadata")
-            .arg("1")
-            .arg("-c:a")
-            .arg("copy")
-            .arg("-c:v")
-            .arg("mpeg4")
-            .arg("-q:v")
-            .arg("2")
-            .arg("-shortest");
-    }
-
-    let result = ffmpeg
-        .arg("-metadata")
-        .arg(format!("artist={}", artist))
-        .arg("-metadata")
-        .arg(format!("album={}", album))
-        .arg("-metadata")
-        .arg(format!("title={}", title))
-        .arg(&output_path)
-        .output();
-
-    match result {
-        Ok(result) if result.status.success() => {
+    match remux_audio_to_video(&source_path, &output_path, Some(&remux_metadata)) {
+        Ok(()) => {
             println!("Remuxed podcast episode to {}", output_path.display());
             Ok(true)
         }
-        Ok(result) => {
-            let _ = fs::remove_file(&output_path);
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            eprintln!("ffmpeg remux failed for {}:\n{}", episode.id, stderr.trim());
-            Ok(false)
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&output_path);
-            eprintln!("Failed to run ffmpeg for {}: {}", episode.id, e);
+        Err(error) => {
+            eprintln!("ffmpeg remux failed for {}:\n{}", episode.id, error);
             Ok(false)
         }
     }
@@ -761,94 +703,6 @@ fn podcast_output_filename(artist: &str, title: &str) -> String {
         sanitize_filename_component(artist),
         sanitize_filename_component(title)
     )
-}
-
-fn probe_audio_metadata(source_path: &Path) -> AppResult<AudioMetadata> {
-    let output = Command::new("ffprobe")
-        .arg("-v")
-        .arg("error")
-        .arg("-show_entries")
-        .arg("format_tags=artist,album,title:stream_tags=artist,album,title")
-        .arg("-of")
-        .arg("json")
-        .arg(source_path)
-        .output()?;
-
-    if !output.status.success() {
-        return Ok(AudioMetadata::default());
-    }
-
-    let value: JsonValue = serde_json::from_slice(&output.stdout)?;
-    let mut metadata = AudioMetadata::default();
-
-    if let Some(format) = value.get("format") {
-        if let Some(tags) = format.get("tags") {
-            metadata.artist = json_tag(tags, "artist");
-            metadata.album = json_tag(tags, "album");
-            metadata.title = json_tag(tags, "title");
-        }
-    }
-
-    if let Some(streams) = value.get("streams").and_then(JsonValue::as_array) {
-        for stream in streams {
-            let Some(tags) = stream.get("tags") else {
-                continue;
-            };
-            if metadata.artist.is_none() {
-                metadata.artist = json_tag(tags, "artist");
-            }
-            if metadata.album.is_none() {
-                metadata.album = json_tag(tags, "album");
-            }
-            if metadata.title.is_none() {
-                metadata.title = json_tag(tags, "title");
-            }
-        }
-    }
-
-    Ok(metadata)
-}
-
-fn json_tag(tags: &JsonValue, name: &str) -> Option<String> {
-    let object = tags.as_object()?;
-    object
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .and_then(|(_, value)| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn probe_attached_artwork(source_path: &Path) -> AppResult<bool> {
-    let output = Command::new("ffprobe")
-        .arg("-v")
-        .arg("error")
-        .arg("-select_streams")
-        .arg("v")
-        .arg("-show_entries")
-        .arg("stream=index:stream_disposition=attached_pic")
-        .arg("-of")
-        .arg("json")
-        .arg(source_path)
-        .output()?;
-
-    if !output.status.success() {
-        return Ok(false);
-    }
-
-    let value: JsonValue = serde_json::from_slice(&output.stdout)?;
-    let Some(streams) = value.get("streams").and_then(JsonValue::as_array) else {
-        return Ok(false);
-    };
-
-    Ok(streams.iter().any(|stream| {
-        stream
-            .get("disposition")
-            .and_then(|disposition| disposition.get("attached_pic"))
-            .and_then(JsonValue::as_i64)
-            == Some(1)
-    }))
 }
 
 fn main() {

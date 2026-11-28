@@ -1,8 +1,200 @@
+use serde_json::Value as JsonValue;
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use unicode_normalization::UnicodeNormalization;
 
 pub type BaseResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Debug, Default)]
+pub struct AudioMetadata {
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub title: Option<String>,
+}
+
+pub fn remux_output_path(source_path: &Path) -> PathBuf {
+    let mut output_path = source_path.to_path_buf();
+    output_path.set_extension("mkv");
+    output_path
+}
+
+pub fn probe_audio_metadata(source_path: &Path) -> BaseResult<AudioMetadata> {
+    let output = Command::new("ffprobe")
+        .arg("-v")
+        .arg("error")
+        .arg("-show_entries")
+        .arg("format_tags=artist,album,title:stream_tags=artist,album,title")
+        .arg("-of")
+        .arg("json")
+        .arg(source_path)
+        .output()?;
+
+    if !output.status.success() {
+        return Ok(AudioMetadata::default());
+    }
+
+    let value: JsonValue = serde_json::from_slice(&output.stdout)?;
+    let mut metadata = AudioMetadata::default();
+
+    if let Some(format) = value.get("format") {
+        if let Some(tags) = format.get("tags") {
+            metadata.artist = json_tag(tags, "artist");
+            metadata.album = json_tag(tags, "album");
+            metadata.title = json_tag(tags, "title");
+        }
+    }
+
+    if let Some(streams) = value.get("streams").and_then(JsonValue::as_array) {
+        for stream in streams {
+            let Some(tags) = stream.get("tags") else {
+                continue;
+            };
+            if metadata.artist.is_none() {
+                metadata.artist = json_tag(tags, "artist");
+            }
+            if metadata.album.is_none() {
+                metadata.album = json_tag(tags, "album");
+            }
+            if metadata.title.is_none() {
+                metadata.title = json_tag(tags, "title");
+            }
+        }
+    }
+
+    Ok(metadata)
+}
+
+pub fn probe_attached_artwork(source_path: &Path) -> BaseResult<bool> {
+    let output = Command::new("ffprobe")
+        .arg("-v")
+        .arg("error")
+        .arg("-select_streams")
+        .arg("v")
+        .arg("-show_entries")
+        .arg("stream=index:stream_disposition=attached_pic")
+        .arg("-of")
+        .arg("json")
+        .arg(source_path)
+        .output()?;
+
+    if !output.status.success() {
+        return Ok(false);
+    }
+
+    let value: JsonValue = serde_json::from_slice(&output.stdout)?;
+    let Some(streams) = value.get("streams").and_then(JsonValue::as_array) else {
+        return Ok(false);
+    };
+
+    Ok(streams.iter().any(|stream| {
+        stream
+            .get("disposition")
+            .and_then(|disposition| disposition.get("attached_pic"))
+            .and_then(JsonValue::as_i64)
+            == Some(1)
+    }))
+}
+
+pub fn remux_audio_to_video(
+    source_path: &Path,
+    output_path: &Path,
+    metadata: Option<&AudioMetadata>,
+) -> BaseResult<()> {
+    if source_path == output_path {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source and output paths must be different",
+        )
+        .into());
+    }
+
+    let effective_metadata = match metadata {
+        Some(metadata) => metadata.clone(),
+        None => probe_audio_metadata(source_path).unwrap_or_default(),
+    };
+    let has_artwork = probe_attached_artwork(source_path).unwrap_or(false);
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.arg("-y").arg("-v").arg("error");
+
+    if has_artwork {
+        ffmpeg
+            .arg("-i")
+            .arg(source_path)
+            .arg("-map")
+            .arg("0:a:0")
+            .arg("-map")
+            .arg("0:v:0")
+            .arg("-map_metadata")
+            .arg("0")
+            .arg("-c")
+            .arg("copy")
+            .arg("-disposition:v:0")
+            .arg("attached_pic");
+    } else {
+        ffmpeg
+            .arg("-f")
+            .arg("lavfi")
+            .arg("-i")
+            .arg("color=c=black:s=320x180:r=1")
+            .arg("-i")
+            .arg(source_path)
+            .arg("-map")
+            .arg("1:a:0")
+            .arg("-map")
+            .arg("0:v:0")
+            .arg("-map_metadata")
+            .arg("1")
+            .arg("-c:a")
+            .arg("copy")
+            .arg("-c:v")
+            .arg("mpeg4")
+            .arg("-q:v")
+            .arg("2")
+            .arg("-shortest");
+    }
+
+    if let Some(artist) = effective_metadata.artist.as_ref() {
+        ffmpeg.arg("-metadata").arg(format!("artist={artist}"));
+    }
+    if let Some(album) = effective_metadata.album.as_ref() {
+        ffmpeg.arg("-metadata").arg(format!("album={album}"));
+    }
+    if let Some(title) = effective_metadata.title.as_ref() {
+        ffmpeg.arg("-metadata").arg(format!("title={title}"));
+    }
+
+    let result = ffmpeg.arg(output_path).output();
+
+    match result {
+        Ok(result) if result.status.success() => Ok(()),
+        Ok(result) => {
+            let _ = fs::remove_file(output_path);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("ffmpeg remux failed:\n{}", stderr.trim()),
+            )
+            .into())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(output_path);
+            Err(error.into())
+        }
+    }
+}
+
+fn json_tag(tags: &JsonValue, name: &str) -> Option<String> {
+    let object = tags.as_object()?;
+    object
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
 
 pub fn get_all_files(root_path: &PathBuf) -> BaseResult<Vec<PathBuf>> {
     let paths = fs::read_dir(root_path)?;
@@ -76,6 +268,18 @@ pub fn common_suffix(names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_remux_output_path_replaces_extension() {
+        assert_eq!(
+            remux_output_path(Path::new("/tmp/episode.mp3")),
+            PathBuf::from("/tmp/episode.mkv")
+        );
+        assert_eq!(
+            remux_output_path(Path::new("/tmp/episode")),
+            PathBuf::from("/tmp/episode.mkv")
+        );
+    }
 
     #[test]
     fn test_common_prefix_ascii() {
