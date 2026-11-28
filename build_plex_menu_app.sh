@@ -52,4 +52,4 @@ fi
 
 printf 'Built %s\n' "$app_dir"
 
-open target/"$profile"/Plex\ Menu.app
+# open target/"$profile"/Plex\ Menu.app

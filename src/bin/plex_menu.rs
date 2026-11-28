@@ -1,14 +1,16 @@
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::macos::EventLoopExtMacOS;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::current;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
@@ -41,26 +43,26 @@ struct PlexConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Track {
-    rating_key: Option<String>,
+    rating_key: String,
     title: String,
     artist: String,
     album: String,
     user_rating: Option<u8>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Playlist {
     name: String,
-    rating_key: Option<String>,
+    rating_key: String,
 }
 
 trait PlexTrackKey {
-    fn plex_track_key(&self) -> Option<String>;
+    fn plex_track_key(&self) -> String;
     fn plex_track_title(&self) -> Option<String>;
 }
 
 impl PlexTrackKey for Track {
-    fn plex_track_key(&self) -> Option<String> {
+    fn plex_track_key(&self) -> String {
         self.rating_key.clone()
     }
 
@@ -70,7 +72,7 @@ impl PlexTrackKey for Track {
 }
 
 impl PlexTrackKey for &Track {
-    fn plex_track_key(&self) -> Option<String> {
+    fn plex_track_key(&self) -> String {
         Track::plex_track_key(*self)
     }
 
@@ -80,8 +82,8 @@ impl PlexTrackKey for &Track {
 }
 
 impl PlexTrackKey for str {
-    fn plex_track_key(&self) -> Option<String> {
-        (!self.trim().is_empty()).then(|| self.trim().to_owned())
+    fn plex_track_key(&self) -> String {
+        self.trim().to_owned()
     }
 
     fn plex_track_title(&self) -> Option<String> {
@@ -90,7 +92,7 @@ impl PlexTrackKey for str {
 }
 
 impl PlexTrackKey for &str {
-    fn plex_track_key(&self) -> Option<String> {
+    fn plex_track_key(&self) -> String {
         str::plex_track_key(*self)
     }
 
@@ -100,8 +102,8 @@ impl PlexTrackKey for &str {
 }
 
 impl PlexTrackKey for String {
-    fn plex_track_key(&self) -> Option<String> {
-        (!self.trim().is_empty()).then(|| self.trim().to_owned())
+    fn plex_track_key(&self) -> String {
+        self.trim().to_owned()
     }
 
     fn plex_track_title(&self) -> Option<String> {
@@ -110,7 +112,7 @@ impl PlexTrackKey for String {
 }
 
 impl PlexTrackKey for &String {
-    fn plex_track_key(&self) -> Option<String> {
+    fn plex_track_key(&self) -> String {
         String::plex_track_key(*self)
     }
 
@@ -120,12 +122,12 @@ impl PlexTrackKey for &String {
 }
 
 trait PlexPlaylistKey {
-    fn plex_playlist_key(&self) -> Option<String>;
+    fn plex_playlist_key(&self) -> String;
     fn plex_playlist_name(&self) -> Option<String>;
 }
 
 impl PlexPlaylistKey for Playlist {
-    fn plex_playlist_key(&self) -> Option<String> {
+    fn plex_playlist_key(&self) -> String {
         self.rating_key.clone()
     }
 
@@ -135,7 +137,7 @@ impl PlexPlaylistKey for Playlist {
 }
 
 impl PlexPlaylistKey for &Playlist {
-    fn plex_playlist_key(&self) -> Option<String> {
+    fn plex_playlist_key(&self) -> String {
         Playlist::plex_playlist_key(*self)
     }
 
@@ -145,8 +147,8 @@ impl PlexPlaylistKey for &Playlist {
 }
 
 impl PlexPlaylistKey for str {
-    fn plex_playlist_key(&self) -> Option<String> {
-        (!self.trim().is_empty()).then(|| self.trim().to_owned())
+    fn plex_playlist_key(&self) -> String {
+        self.trim().to_owned()
     }
 
     fn plex_playlist_name(&self) -> Option<String> {
@@ -155,7 +157,7 @@ impl PlexPlaylistKey for str {
 }
 
 impl PlexPlaylistKey for &str {
-    fn plex_playlist_key(&self) -> Option<String> {
+    fn plex_playlist_key(&self) -> String {
         str::plex_playlist_key(*self)
     }
 
@@ -165,8 +167,8 @@ impl PlexPlaylistKey for &str {
 }
 
 impl PlexPlaylistKey for String {
-    fn plex_playlist_key(&self) -> Option<String> {
-        (!self.trim().is_empty()).then(|| self.trim().to_owned())
+    fn plex_playlist_key(&self) -> String {
+        self.trim().to_owned()
     }
 
     fn plex_playlist_name(&self) -> Option<String> {
@@ -175,7 +177,7 @@ impl PlexPlaylistKey for String {
 }
 
 impl PlexPlaylistKey for &String {
-    fn plex_playlist_key(&self) -> Option<String> {
+    fn plex_playlist_key(&self) -> String {
         String::plex_playlist_key(*self)
     }
 
@@ -257,8 +259,8 @@ fn find_env_path() -> Option<PathBuf> {
 
 mod api {
     use super::{
-        find_env_path, parse_dotenv, Playlist, PlexConfig, PlexPlaylistKey, PlexTrackKey, Track,
-        DEFAULT_SERVER_URL,
+        DEFAULT_SERVER_URL, Playlist, PlexConfig, PlexPlaylistKey, PlexTrackKey, Track,
+        find_env_path, parse_dotenv,
     };
     use curl::easy::{Easy, List};
     use serde_json::Value;
@@ -366,8 +368,8 @@ mod api {
         Ok(response)
     }
 
-    fn plex_get_json(config: &PlexConfig, path: &str) -> Result<Value, String> {
-        let response = plex_request(config, path, "GET")?;
+    fn plex_get_json(path: &str) -> Result<Value, String> {
+        let response = plex_request(&load_plex_config(), path, "GET")?;
         serde_json::from_slice(&response).map_err(|error| error.to_string())
     }
 
@@ -399,7 +401,7 @@ mod api {
         };
 
         Track {
-            rating_key: (!rating_key.is_empty()).then_some(rating_key),
+            rating_key,
             title: string_field(value, "title"),
             artist: string_field(value, "grandparentTitle"),
             album: string_field(value, "parentTitle"),
@@ -414,26 +416,6 @@ mod api {
             .chars()
             .filter(|character| !character.is_whitespace())
             .collect()
-    }
-
-    fn track_matches(track: &Track, playlist_track: &Track) -> bool {
-        if let (Some(track_key), Some(playlist_key)) = (
-            track.rating_key.as_deref(),
-            playlist_track.rating_key.as_deref(),
-        ) {
-            if track_key == playlist_key {
-                return true;
-            }
-        }
-
-        !track.title.is_empty()
-            && normalized(&track.title) == normalized(&playlist_track.title)
-            && (track.artist.is_empty()
-                || playlist_track.artist.is_empty()
-                || normalized(&track.artist) == normalized(&playlist_track.artist))
-            && (track.album.is_empty()
-                || playlist_track.album.is_empty()
-                || normalized(&track.album) == normalized(&playlist_track.album))
     }
 
     fn is_smart_playlist(value: &Value) -> bool {
@@ -463,87 +445,47 @@ mod api {
         encoded
     }
 
-    fn playlist_membership(
-        config: &PlexConfig,
-        track: &Track,
-        playlist_key: &str,
-    ) -> Result<(bool, Option<String>), String> {
-        let items = plex_get_json(
-            config,
-            &format!("/playlists/{}/items", percent_encode(playlist_key)),
-        )?;
+    pub fn playlist_contains_track(track_key: &str, playlist_key: &str) -> Result<bool, String> {
+        let items = plex_get_json(&format!(
+            "/playlists/{}/items",
+            percent_encode(playlist_key)
+        ))?;
 
         for playlist_track in metadata_array(&items) {
             let track_from_playlist = track_from_metadata(playlist_track);
-            if track_matches(track, &track_from_playlist) {
+            if track_key == track_from_playlist.rating_key {
                 let item_id = string_field(playlist_track, "playlistItemID");
-                let item_id = (!item_id.is_empty()).then_some(item_id).or_else(|| {
-                    let id = string_field(playlist_track, "id");
-                    (!id.is_empty()).then_some(id)
-                });
-                return Ok((true, item_id));
+                if !item_id.is_empty() {
+                    return Ok(true);
+                }
             }
         }
 
-        Ok((false, None))
-    }
-
-    fn get_playlist_membership(
-        track: impl PlexTrackKey,
-        playlist: impl PlexPlaylistKey,
-    ) -> Result<bool, String> {
-        let config = load_plex_config();
-        let track_key = track
-            .plex_track_key()
-            .ok_or_else(|| "Track has no Plex rating key".to_owned())?;
-        let playlist_key = playlist
-            .plex_playlist_key()
-            .ok_or_else(|| "Playlist has no Plex rating key".to_owned())?;
-
-        let track = Track {
-            rating_key: Some(track_key),
-            title: track.plex_track_title().unwrap_or_default(),
-            ..Track::default()
-        };
-        let (included, _) = playlist_membership(&config, &track, &playlist_key)?;
-        Ok(included)
+        Ok(false)
     }
 
     fn toggle_playlist_membership(
         track: impl PlexTrackKey,
         playlist: impl PlexPlaylistKey,
     ) -> Result<bool, String> {
-        let config = load_plex_config();
-        let track_key = track
-            .plex_track_key()
-            .ok_or_else(|| "Track has no Plex rating key".to_owned())?;
-        let playlist_key = playlist
-            .plex_playlist_key()
-            .ok_or_else(|| "Playlist has no Plex rating key".to_owned())?;
+        let track_key = track.plex_track_key();
+        let playlist_key = playlist.plex_playlist_key();
 
-        let track = Track {
-            rating_key: Some(track_key.clone()),
-            title: track.plex_track_title().unwrap_or_default(),
-            ..Track::default()
-        };
-        let (included, item_id) = playlist_membership(&config, &track, &playlist_key)?;
+        let contains_track = playlist_contains_track(&track_key, &playlist_key)?;
 
-        if included {
-            let item_id = item_id.ok_or_else(|| {
-                "Plex returned the playlist item but not its playlist item ID".to_owned()
-            })?;
+        if contains_track {
             plex_request(
-                &config,
+                &load_plex_config(),
                 &format!(
                     "/playlists/{}/items/{}",
                     percent_encode(&playlist_key),
-                    percent_encode(&item_id)
+                    percent_encode(&track_key)
                 ),
                 "DELETE",
             )?;
             Ok(false)
         } else {
-            let machine_identifier = plex_get_json(&config, "/identity")
+            let machine_identifier = plex_get_json("/identity")
                 .ok()
                 .and_then(|identity| {
                     identity["MediaContainer"]["machineIdentifier"]
@@ -556,7 +498,7 @@ mod api {
                 machine_identifier, track_key
             );
             plex_request(
-                &config,
+                &load_plex_config(),
                 &format!(
                     "/playlists/{}/items?uri={}",
                     percent_encode(&playlist_key),
@@ -569,14 +511,8 @@ mod api {
     }
 
     fn get_star_rating(track: impl PlexTrackKey) -> Result<Option<u8>, String> {
-        let config = load_plex_config();
-        let track_key = track
-            .plex_track_key()
-            .ok_or_else(|| "Track has no Plex rating key".to_owned())?;
-        let metadata = plex_get_json(
-            &config,
-            &format!("/library/metadata/{}", percent_encode(&track_key)),
-        )?;
+        let track_key = track.plex_track_key();
+        let metadata = plex_get_json(&format!("/library/metadata/{}", percent_encode(&track_key)))?;
 
         Ok(metadata_array(&metadata)
             .first()
@@ -595,9 +531,7 @@ mod api {
 
     fn set_star_rating(track: impl PlexTrackKey, rating: u8) -> Result<(), String> {
         let config = load_plex_config();
-        let track_key = track
-            .plex_track_key()
-            .ok_or_else(|| "Track has no Plex rating key".to_owned())?;
+        let track_key = track.plex_track_key();
         let rating = rating.min(10);
         plex_request(
             &config,
@@ -611,31 +545,34 @@ mod api {
         Ok(())
     }
 
-    fn get_current_track() -> Result<Option<Track>, String> {
-        let config = load_plex_config();
-        let sessions = plex_get_json(&config, "/status/sessions")?;
+    pub fn get_current_track() -> Result<Option<Track>, String> {
+        let sessions = plex_get_json("/status/sessions")?;
+        let sessions = metadata_array(&sessions);
+        let sessions: Vec<&Value> = sessions
+            .iter()
+            .filter(|s| s["User"]["title"] == "robin.9727")
+            .collect();
 
-        for session in metadata_array(&sessions) {
-            let media_type = session["type"].as_str();
-            if media_type.is_some() && media_type != Some("track") {
-                continue;
-            }
-            let playing = session["Player"]["state"].as_str() == Some("playing")
-                || session["player"]["state"].as_str() == Some("playing");
-            if playing {
-                let track = track_from_metadata(session);
-                if !track.title.is_empty() {
-                    return Ok(Some(track));
-                }
-            }
+        if sessions.len() > 1 {
+            return Err("Multiple sessions found for user".to_owned());
         }
 
-        Ok(None)
+        if sessions.is_empty() || sessions[0]["type"] != "track" {
+            return Ok(None);
+        }
+
+        // println!(
+        //     "Player state: {:?}",
+        //     sessions[0]["Player"]["state"].as_str()
+        // );
+
+        let track = track_from_metadata(sessions[0]);
+        Ok(Some(track))
     }
 
-    fn get_playlists() -> Result<Vec<Playlist>, String> {
+    pub fn get_playlists() -> Result<Vec<Playlist>, String> {
         let config = load_plex_config();
-        let playlists = plex_get_json(&config, "/playlists?playlistType=audio")?;
+        let playlists = plex_get_json("/playlists?playlistType=audio")?;
         let mut result = Vec::new();
 
         for playlist in metadata_array(&playlists) {
@@ -647,10 +584,7 @@ mod api {
                 continue;
             }
             let rating_key = string_field(playlist, "ratingKey");
-            result.push(Playlist {
-                name,
-                rating_key: (!rating_key.is_empty()).then_some(rating_key),
-            });
+            result.push(Playlist { name, rating_key });
         }
 
         Ok(result)
@@ -659,9 +593,72 @@ mod api {
 
 const QUIT_ITEM_ID: &str = "quit";
 
-fn main() {
+struct State {
+    track: Option<Track>,
+    playlists: Vec<(Playlist, bool)>,
+}
+
+fn get_new_state(prev_state: &State, force_full_fetch: bool) -> Result<State, String> {
+    // Hold onto the previous state if no new track is playing
+    let current_track = {
+        let playing_track = api::get_current_track()?;
+        if let Some(pt) = playing_track {
+            Some(pt)
+        } else if let Some(pst) = prev_state.track.clone() {
+            Some(pst)
+        } else {
+            None
+        }
+    };
+
+    let should_fetch_playlists = force_full_fetch || current_track != prev_state.track;
+
+    let playlists = if let Some(track) = &current_track
+        && should_fetch_playlists
+    {
+        // Playlists
+        let mut playlist_map = Vec::new();
+        let playlists = api::get_playlists()?;
+        for p in playlists {
+            let contains = api::playlist_contains_track(&track.rating_key, &p.rating_key)?;
+            playlist_map.push((p, contains));
+        }
+        playlist_map
+    } else {
+        Vec::new()
+    };
+
+    Ok(State {
+        track: current_track,
+        playlists,
+    })
+}
+
+#[tokio::main]
+async fn main() {
     let mut event_loop = EventLoop::new();
     event_loop.set_dock_visibility(false);
+
+    tokio::spawn(async {
+        let mut prev_state = State {
+            track: None,
+            playlists: Vec::new(),
+        };
+        loop {
+            let start_time = std::time::Instant::now();
+            let new_state = match get_new_state(&prev_state, false) {
+                Ok(state) => state,
+                Err(err) => {
+                    eprintln!("Error getting new state: {}", err);
+                    break;
+                }
+            };
+            println!("Time taken to get new state: {:?}", start_time.elapsed());
+
+            prev_state = new_state;
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    });
 
     let song_item = MenuItem::with_id("song", "Song: none", false, None);
     let artist_item = MenuItem::with_id("artist", "Artist: none", false, None);
@@ -694,7 +691,7 @@ fn main() {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_title(">Plex")
+        .with_title("Plex")
         .with_tooltip("Plex Menu")
         .build()
         .expect("failed to create the macOS menu bar item");
