@@ -327,57 +327,45 @@ mod api {
         config
     }
 
-    fn plex_request(config: &PlexConfig, path: &str, method: &str) -> Result<Vec<u8>, String> {
+    fn plex_request(config: &PlexConfig, path: &str, method: &str) -> anyhow::Result<Vec<u8>> {
         let url = format!("{}{}", config.server_url, path);
         let mut easy = Easy::new();
-        easy.url(&url).map_err(|error| error.to_string())?;
-        easy.custom_request(method)
-            .map_err(|error| error.to_string())?;
-        easy.follow_location(true)
-            .map_err(|error| error.to_string())?;
-        easy.timeout(Duration::from_secs(4))
-            .map_err(|error| error.to_string())?;
-        easy.useragent("Plex Menu/1.0")
-            .map_err(|error| error.to_string())?;
+        easy.url(&url)?;
+        easy.custom_request(method)?;
+        easy.follow_location(true)?;
+        easy.timeout(Duration::from_secs(4))?;
+        easy.useragent("Plex Menu/1.0")?;
 
         let mut headers = List::new();
-        headers
-            .append("Accept: application/json")
-            .map_err(|error| error.to_string())?;
-        headers
-            .append("X-Plex-Client-Identifier: com.robinwragg.plex-menu")
-            .map_err(|error| error.to_string())?;
+        headers.append("Accept: application/json")?;
+        headers.append("X-Plex-Client-Identifier: com.robinwragg.plex-menu")?;
         if let Some(token) = &config.token {
-            headers
-                .append(&format!("X-Plex-Token: {token}"))
-                .map_err(|error| error.to_string())?;
+            headers.append(&format!("X-Plex-Token: {token}"))?;
         }
-        easy.http_headers(headers)
-            .map_err(|error| error.to_string())?;
+        easy.http_headers(headers)?;
 
         let mut response = Vec::new();
         {
             let mut transfer = easy.transfer();
-            transfer
-                .write_function(|data| {
-                    response.extend_from_slice(data);
-                    Ok(data.len())
-                })
-                .map_err(|error| error.to_string())?;
-            transfer.perform().map_err(|error| error.to_string())?;
+            transfer.write_function(|data| {
+                response.extend_from_slice(data);
+                Ok(data.len())
+            })?;
+            transfer.perform()?;
         }
 
-        let status = easy.response_code().map_err(|error| error.to_string())?;
+        let status = easy.response_code()?;
         if !(200..300).contains(&status) {
-            return Err(format!("Plex returned HTTP {status}"));
+            return Err(anyhow::anyhow!("Plex returned HTTP {status}"));
         }
 
         Ok(response)
     }
 
-    fn plex_get_json(path: &str) -> Result<Value, String> {
-        let response = plex_request(&load_plex_config(), path, "GET")?;
-        serde_json::from_slice(&response).map_err(|error| error.to_string())
+    fn plex_get_json(path: &str) -> anyhow::Result<Value> {
+        let response = plex_request(&load_plex_config(), path, "GET")
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(serde_json::from_slice(&response)?)
     }
 
     fn metadata_array(value: &Value) -> &[Value] {
@@ -452,7 +440,7 @@ mod api {
         encoded
     }
 
-    pub fn playlist_contains_track(track_key: &str, playlist_key: &str) -> Result<bool, String> {
+    pub fn playlist_contains_track(track_key: &str, playlist_key: &str) -> anyhow::Result<bool> {
         let items = plex_get_json(&format!(
             "/playlists/{}/items",
             percent_encode(playlist_key)
@@ -474,7 +462,7 @@ mod api {
     fn toggle_playlist_membership(
         track: impl PlexTrackKey,
         playlist: impl PlexPlaylistKey,
-    ) -> Result<bool, String> {
+    ) -> anyhow::Result<bool> {
         let track_key = track.plex_track_key();
         let playlist_key = playlist.plex_playlist_key();
 
@@ -517,7 +505,7 @@ mod api {
         }
     }
 
-    fn get_star_rating(track: impl PlexTrackKey) -> Result<Option<u8>, String> {
+    fn get_star_rating(track: impl PlexTrackKey) -> anyhow::Result<Option<u8>> {
         let track_key = track.plex_track_key();
         let metadata = plex_get_json(&format!("/library/metadata/{}", percent_encode(&track_key)))?;
 
@@ -536,7 +524,7 @@ mod api {
             }))
     }
 
-    fn set_star_rating(track: impl PlexTrackKey, rating: u8) -> Result<(), String> {
+    fn set_star_rating(track: impl PlexTrackKey, rating: u8) -> anyhow::Result<()> {
         let config = load_plex_config();
         let track_key = track.plex_track_key();
         let rating = rating.min(10);
@@ -552,7 +540,7 @@ mod api {
         Ok(())
     }
 
-    pub fn get_current_track() -> Result<Option<Track>, String> {
+    pub fn get_current_track() -> anyhow::Result<Option<Track>> {
         let sessions = plex_get_json("/status/sessions")?;
         let sessions = metadata_array(&sessions);
         let sessions: Vec<&Value> = sessions
@@ -561,7 +549,7 @@ mod api {
             .collect();
 
         if sessions.len() > 1 {
-            return Err("Multiple sessions found for user".to_owned());
+            return Err(anyhow::anyhow!("Multiple sessions found for user"));
         }
 
         if sessions.is_empty() || sessions[0]["type"] != "track" {
@@ -577,8 +565,7 @@ mod api {
         Ok(Some(track))
     }
 
-    pub fn get_playlists() -> Result<Vec<Playlist>, String> {
-        let config = load_plex_config();
+    pub fn get_playlists() -> anyhow::Result<Vec<Playlist>> {
         let playlists = plex_get_json("/playlists?playlistType=audio")?;
         let mut result = Vec::new();
 
@@ -603,78 +590,73 @@ const QUIT_ITEM_ID: &str = "quit";
 // TODO: makes more sense if the option is around the whole state instead of the track.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
-    track: Option<Track>,
+    track: Track,
     playlists: Vec<(Playlist, bool)>,
 }
 
-fn get_new_state(prev_state: &State, force_full_fetch: bool) -> Result<State, String> {
-    // Hold onto the previous state if no new track is playing
-    let current_track = {
-        let playing_track = api::get_current_track()?;
-        if let Some(pt) = playing_track {
-            Some(pt)
-        } else if let Some(pst) = prev_state.track.clone() {
-            Some(pst)
-        } else {
-            None
-        }
+fn get_new_state(
+    prev_state: &Option<State>,
+    force_full_fetch: bool,
+) -> anyhow::Result<Option<State>> {
+    let playing_track = if let Some(track) = api::get_current_track()? {
+        track
+    } else {
+        return Ok(None);
     };
 
-    let should_fetch_playlists = force_full_fetch || current_track != prev_state.track;
-
-    let playlists = if let Some(track) = &current_track
-        && should_fetch_playlists
-    {
+    if force_full_fetch || Some(playing_track.clone()) != prev_state.clone().map(|s| s.track) {
         // Playlists
-        let mut playlist_map = Vec::new();
+        let mut playlists_state = Vec::new();
         let playlists = api::get_playlists()?;
         for p in playlists {
-            let contains = api::playlist_contains_track(&track.rating_key, &p.rating_key)?;
-            playlist_map.push((p, contains));
+            let contains = api::playlist_contains_track(&playing_track.rating_key, &p.rating_key)?;
+            playlists_state.push((p, contains));
         }
-        playlist_map
+        Ok(Some(State {
+            track: playing_track,
+            playlists: playlists_state,
+        }))
     } else {
-        prev_state.playlists.clone()
-    };
-
-    Ok(State {
-        track: current_track,
-        playlists,
-    })
+        Ok(prev_state.clone())
+    }
 }
 
-fn build_menu(state: State) -> Result<Menu> {
+fn build_menu(state: Option<State>) -> Result<Menu> {
     let menu = Menu::new();
 
-    if let Some(track) = &state.track {
-        menu.append_items(&[
-            &MenuItem::with_id("track_title", &track.title, false, None),
-            &MenuItem::with_id("track_artist", &track.artist, false, None),
-            &MenuItem::with_id("track_album", &track.album, false, None),
-            &PredefinedMenuItem::separator(),
-        ])?;
-
-        menu.append(&CheckMenuItem::with_id(
-            "rating:1",
-            "★ (ratings todo)",
-            true,
-            true, // checked
-            None,
-        ))?;
-
-        let mut playlists = state.playlists.clone();
-        playlists.sort_by_key(|p| p.0.name.clone());
-        for playlist in playlists {
-            menu.append(&CheckMenuItem::with_id(
-                &format!("playlist:{}", playlist.0.rating_key),
-                &playlist.0.name,
-                true,
-                playlist.1, // checked
-                None,
-            ))?;
-        }
+    let state = if let Some(state) = state {
+        state
     } else {
         menu.append_items(&[&MenuItem::with_id("no_info", "(no info)", true, None)])?;
+        return Ok(menu);
+    };
+
+    menu.append_items(&[
+        &MenuItem::with_id("track_artist", &state.track.artist, false, None),
+        &MenuItem::with_id("track_album", &state.track.album, false, None),
+        &PredefinedMenuItem::separator(),
+    ])?;
+
+    menu.append(&CheckMenuItem::with_id(
+        "rating:1",
+        "★ (ratings todo)",
+        true,
+        true, // checked
+        None,
+    ))?;
+
+    menu.append(&PredefinedMenuItem::separator())?;
+
+    let mut playlists = state.playlists.clone();
+    playlists.sort_by_key(|p| p.0.name.clone());
+    for playlist in playlists {
+        menu.append(&CheckMenuItem::with_id(
+            &format!("playlist:{}", playlist.0.rating_key),
+            &playlist.0.name,
+            true,
+            playlist.1, // checked
+            None,
+        ))?;
     }
 
     menu.append(&MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None))?;
@@ -690,10 +672,7 @@ async fn main() {
     let ui_state_for_menu = Arc::clone(&ui_state_master);
     let ui_state_for_tokio = Arc::clone(&ui_state_master);
     tokio::spawn(async move {
-        let mut prev_state = State {
-            track: None,
-            playlists: Vec::new(),
-        };
+        let mut prev_state = None;
         loop {
             let start_time = std::time::Instant::now();
             let new_state = match get_new_state(&prev_state, false) {
@@ -706,18 +685,14 @@ async fn main() {
             println!("Time taken to get new state: {:?}", start_time.elapsed());
 
             if new_state != prev_state {
-                *ui_state_for_tokio.lock().unwrap() = Some(new_state.clone());
+                *ui_state_for_tokio.lock().unwrap() = new_state.clone();
             }
             prev_state = new_state;
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     });
 
-    let menu = build_menu(State {
-        track: None,
-        playlists: Vec::new(),
-    })
-    .unwrap();
+    let menu = build_menu(None).unwrap();
 
     let app_ref = app.clone();
     let tray_menu = RefCell::new(Some(menu));
@@ -730,21 +705,27 @@ async fn main() {
             .unwrap(),
     ));
 
-    let update_ui = move |state: State| {
-        println!("Updating UI with new state");
-        let menu = build_menu(state).unwrap();
+    let update_ui = move || {
+        if let Some(state) = ui_state_for_menu.lock().unwrap().take() {
+            println!("Updating UI with new state");
+            let track_title = state.track.title.clone();
+            let menu = build_menu(Some(state)).unwrap();
 
-        tray_icon
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .set_menu(Some(Box::new(menu)));
+            tray_icon
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .set_title(Some(track_title));
+            tray_icon
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .set_menu(Some(Box::new(menu)));
+        }
     };
 
     let timer_block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-        if let Some(state) = ui_state_for_menu.lock().unwrap().take() {
-            update_ui(state);
-        }
+        update_ui();
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event {
