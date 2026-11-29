@@ -38,7 +38,7 @@ use objc2_foundation::{
     NSString,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:32400";
 const MENU_BAR_TITLE_MAX_WIDTH: f64 = 150.0;
 
@@ -706,7 +706,6 @@ async fn main() {
         }
     });
 
-    let quit_item = MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None);
     let menu = build_menu(State {
         track: None,
         playlists: Vec::new(),
@@ -715,29 +714,24 @@ async fn main() {
 
     let app_ref = app.clone();
     let tray_menu = RefCell::new(Some(menu));
-    let tray_icon = RefCell::new(None);
+    let tray_icon = RefCell::new(Some(
+        TrayIconBuilder::new()
+            .with_menu(Box::new(tray_menu.borrow_mut().take().unwrap()))
+            .with_title("Plex")
+            .with_tooltip("Plex Menu")
+            .build()
+            .unwrap(),
+    ));
     let timer_block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-        if tray_icon.borrow().is_none() {
-            let menu = tray_menu.borrow_mut().take().unwrap();
-            *tray_icon.borrow_mut() = Some(
-                TrayIconBuilder::new()
-                    .with_menu(Box::new(menu))
-                    .with_title("Plex")
-                    .with_tooltip("Plex Menu")
-                    .build()
-                    .unwrap(),
-            );
-        }
-
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event {
                 MenuEvent { id } if id.0.starts_with("rating:") => {
                     println!("Rating selected: {:?}", id);
                 }
-                MenuEvent { id } if id.0.starts_with("playlist") => {
+                MenuEvent { id } if id.0.starts_with("playlist:") => {
                     println!("Playlist selected: {:?}", id);
                 }
-                MenuEvent { id } if id == quit_item.id() => {
+                MenuEvent { id } if id == "quit" => {
                     app_ref.terminate(None);
                 }
                 MenuEvent { id } => {
@@ -754,11 +748,11 @@ async fn main() {
                     })
                     .unwrap();
 
-                    if let Some(tray) = tray_icon.borrow().as_ref() {
-                        tray.set_menu(Some(Box::new(menu)));
-                    } else {
-                        *tray_menu.borrow_mut() = Some(menu);
-                    }
+                    tray_icon
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .set_menu(Some(Box::new(menu)));
                 }
             }
         }
