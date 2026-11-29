@@ -440,7 +440,13 @@ mod api {
         encoded
     }
 
-    pub fn playlist_contains_track(track_key: &str, playlist_key: &str) -> anyhow::Result<bool> {
+    pub fn playlist_contains_track_cached(
+        track_key: &str,
+        playlist_key: &str,
+    ) -> anyhow::Result<bool> {
+    }
+
+    fn playlist_contains_track(track_key: &str, playlist_key: &str) -> anyhow::Result<bool> {
         let items = plex_get_json(&format!(
             "/playlists/{}/items",
             percent_encode(playlist_key)
@@ -567,8 +573,10 @@ mod api {
 
     pub fn get_playlists() -> anyhow::Result<Vec<Playlist>> {
         let playlists = plex_get_json("/playlists?playlistType=audio")?;
-        let mut result = Vec::new();
 
+        println!("Playlists JSON: {}", playlists.to_string());
+
+        let mut result = Vec::new();
         for playlist in metadata_array(&playlists) {
             if is_smart_playlist(playlist) {
                 continue;
@@ -594,24 +602,24 @@ struct State {
     playlists: Vec<(Playlist, bool)>,
 }
 
-fn get_new_state(
-    prev_state: &Option<State>,
-    force_full_fetch: bool,
-) -> anyhow::Result<Option<State>> {
+fn get_new_state(prev_state: &Option<State>) -> anyhow::Result<Option<State>> {
     let playing_track = if let Some(track) = api::get_current_track()? {
         track
     } else {
         return Ok(None);
     };
 
-    if force_full_fetch || Some(playing_track.clone()) != prev_state.clone().map(|s| s.track) {
+    if Some(playing_track.clone()) != prev_state.clone().map(|s| s.track) {
         // Playlists
         let mut playlists_state = Vec::new();
         let playlists = api::get_playlists()?;
+        println!("{} playlists found", playlists.len());
         for p in playlists {
-            let contains = api::playlist_contains_track(&playing_track.rating_key, &p.rating_key)?;
+            let contains =
+                api::playlist_contains_track_cached(&playing_track.rating_key, &p.rating_key)?;
             playlists_state.push((p, contains));
         }
+        delete_oldest_playlist_track_cache();
         Ok(Some(State {
             track: playing_track,
             playlists: playlists_state,
@@ -624,42 +632,43 @@ fn get_new_state(
 fn build_menu(state: Option<State>) -> Result<Menu> {
     let menu = Menu::new();
 
-    let state = if let Some(state) = state {
-        state
+    if let Some(state) = state {
+        menu.append_items(&[
+            &MenuItem::with_id("track_artist", &state.track.artist, false, None),
+            &MenuItem::with_id("track_album", &state.track.album, false, None),
+            &PredefinedMenuItem::separator(),
+        ])?;
+
+        menu.append(&CheckMenuItem::with_id(
+            "rating:1",
+            "★ (ratings todo)",
+            true,
+            true, // checked
+            None,
+        ))?;
+
+        menu.append(&PredefinedMenuItem::separator())?;
+
+        let mut playlists = state.playlists.clone();
+        playlists.sort_by_key(|p| p.0.name.clone());
+        for playlist in playlists {
+            menu.append(&CheckMenuItem::with_id(
+                &format!("playlist:{}", playlist.0.rating_key),
+                &playlist.0.name,
+                true,
+                playlist.1, // checked
+                None,
+            ))?;
+        }
     } else {
-        menu.append_items(&[&MenuItem::with_id("no_info", "(no info)", true, None)])?;
-        return Ok(menu);
+        menu.append_items(&[&MenuItem::with_id("no_info", "No info", false, None)])?;
     };
 
     menu.append_items(&[
-        &MenuItem::with_id("track_artist", &state.track.artist, false, None),
-        &MenuItem::with_id("track_album", &state.track.album, false, None),
         &PredefinedMenuItem::separator(),
+        &MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None),
     ])?;
 
-    menu.append(&CheckMenuItem::with_id(
-        "rating:1",
-        "★ (ratings todo)",
-        true,
-        true, // checked
-        None,
-    ))?;
-
-    menu.append(&PredefinedMenuItem::separator())?;
-
-    let mut playlists = state.playlists.clone();
-    playlists.sort_by_key(|p| p.0.name.clone());
-    for playlist in playlists {
-        menu.append(&CheckMenuItem::with_id(
-            &format!("playlist:{}", playlist.0.rating_key),
-            &playlist.0.name,
-            true,
-            playlist.1, // checked
-            None,
-        ))?;
-    }
-
-    menu.append(&MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None))?;
     Ok(menu)
 }
 
@@ -674,12 +683,14 @@ async fn main() {
     tokio::spawn(async move {
         let mut prev_state = None;
         loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+
             let start_time = std::time::Instant::now();
-            let new_state = match get_new_state(&prev_state, false) {
+            let new_state = match get_new_state(&prev_state) {
                 Ok(state) => state,
                 Err(err) => {
                     eprintln!("Error getting new state: {}", err);
-                    break;
+                    continue;
                 }
             };
             println!("Time taken to get new state: {:?}", start_time.elapsed());
@@ -688,7 +699,6 @@ async fn main() {
                 *ui_state_for_tokio.lock().unwrap() = new_state.clone();
             }
             prev_state = new_state;
-            tokio::time::sleep(POLL_INTERVAL).await;
         }
     });
 
