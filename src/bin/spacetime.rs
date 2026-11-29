@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use objc2_app_kit::{NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification};
-use objc2_foundation::NSNotification;
-use tao::event::{Event, StartCause};
-use tao::event_loop::{ControlFlow, EventLoop};
-use tao::platform::macos::EventLoopExtMacOS;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification,
+};
+use objc2_foundation::{NSNotification, NSTimer};
 use tray_icon::TrayIconBuilder;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use vigilia_platform::LidState;
 
 const PAUSE_ITEM_ID: &str = "pause";
@@ -127,6 +128,10 @@ fn save_elapsed(path: Option<&Path>, elapsed: Duration) {
 }
 
 fn main() {
+    let mtm = MainThreadMarker::new().expect("spacetime must run on the main thread");
+    let application = NSApplication::sharedApplication(mtm);
+    application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
     let space_id = space_id();
     let timer_file = timer_file_path();
 
@@ -162,9 +167,6 @@ fn main() {
             std::thread::sleep(TIMER_SAVE_INTERVAL);
         }
     });
-
-    let mut event_loop = EventLoop::new();
-    event_loop.set_dock_visibility(false);
 
     let notification_state = Arc::clone(&state);
     let space_change_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
@@ -225,10 +227,12 @@ fn main() {
         .build()
         .expect("failed to create the macOS menu bar item");
 
-    let mut should_exit = false;
-    event_loop.run(move |_event, _event_loop, control_flow| {
+    let timer_application = application.clone();
+    let timer_state = Arc::clone(&state);
+    let timer_file_for_loop = timer_file.clone();
+    let timer_block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
         while let Ok(menu_event) = MenuEvent::receiver().try_recv() {
-            let mut app_state = state.lock().unwrap();
+            let mut app_state = timer_state.lock().unwrap();
             match menu_event.id().as_ref() {
                 PAUSE_ITEM_ID => {
                     app_state.manually_paused = !app_state.manually_paused;
@@ -238,70 +242,64 @@ fn main() {
                     } else {
                         "Pause"
                     });
-                    save_elapsed(timer_file.as_deref(), app_state.elapsed);
+                    save_elapsed(timer_file_for_loop.as_deref(), app_state.elapsed);
                 }
                 RESET_ITEM_ID => {
                     app_state.elapsed = Duration::ZERO;
                     app_state.last_tick = Some(Instant::now());
-                    save_elapsed(timer_file.as_deref(), app_state.elapsed);
+                    save_elapsed(timer_file_for_loop.as_deref(), app_state.elapsed);
                 }
                 QUIT_ITEM_ID => {
                     stop.store(true, Ordering::Relaxed);
-                    save_elapsed(timer_file.as_deref(), app_state.elapsed);
-                    should_exit = true;
+                    save_elapsed(timer_file_for_loop.as_deref(), app_state.elapsed);
+                    timer_application.terminate(None);
                 }
                 _ => {}
             }
             drop(app_state);
         }
 
-        if !should_exit
-            && matches!(
-                _event,
-                Event::NewEvents(StartCause::Init)
-                    | Event::NewEvents(StartCause::ResumeTimeReached { .. })
-                    | Event::NewEvents(StartCause::Poll)
-            )
-        {
-            let now = Instant::now();
-            let mut app_state = state.lock().unwrap();
+        let now = Instant::now();
+        let mut app_state = timer_state.lock().unwrap();
 
-            if let Some(wallpaper_name) = app_state.wallpaper_name.as_deref() {
-                wallpaper_item.set_text(format!("Wallpaper: {wallpaper_name}"));
-            } else {
-                wallpaper_item.set_text("Wallpaper: unknown");
-            }
-            lid_item.set_text(lid_status(app_state.lid_state));
-
-            if is_paused(&app_state) {
-                app_state.last_tick = Some(now);
-            } else if let Some(last_tick) = app_state.last_tick {
-                app_state.elapsed = app_state
-                    .elapsed
-                    .saturating_add(elapsed_delta(last_tick, now));
-                app_state.last_tick = Some(now);
-            } else {
-                app_state.last_tick = Some(now);
-            }
-
-            let title = status_title(&app_state);
-            time_item.set_text(format!(
-                "Time: {}",
-                format_duration(app_state.elapsed, true)
-            ));
-            tray.set_title(Some(title));
-            let _ = tray.set_tooltip(Some(format!(
-                "Spacetime — {}",
-                format_duration(app_state.elapsed, true)
-            )));
-        }
-
-        if should_exit {
-            *control_flow = ControlFlow::Exit;
+        if let Some(wallpaper_name) = app_state.wallpaper_name.as_deref() {
+            wallpaper_item.set_text(format!("Wallpaper: {wallpaper_name}"));
         } else {
-            *control_flow = ControlFlow::WaitUntil(Instant::now() + UI_UPDATE_INTERVAL);
+            wallpaper_item.set_text("Wallpaper: unknown");
         }
+        lid_item.set_text(lid_status(app_state.lid_state));
+
+        if is_paused(&app_state) {
+            app_state.last_tick = Some(now);
+        } else if let Some(last_tick) = app_state.last_tick {
+            app_state.elapsed = app_state
+                .elapsed
+                .saturating_add(elapsed_delta(last_tick, now));
+            app_state.last_tick = Some(now);
+        } else {
+            app_state.last_tick = Some(now);
+        }
+
+        let title = status_title(&app_state);
+        time_item.set_text(format!(
+            "Time: {}",
+            format_duration(app_state.elapsed, true)
+        ));
+        tray.set_title(Some(title));
+        let _ = tray.set_tooltip(Some(format!(
+            "Spacetime — {}",
+            format_duration(app_state.elapsed, true)
+        )));
     });
+
+    let _timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+            UI_UPDATE_INTERVAL.as_secs_f64(),
+            true,
+            &timer_block,
+        )
+    };
+    application.run();
 }
 
 #[cfg(test)]
