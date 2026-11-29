@@ -601,6 +601,7 @@ mod api {
 const QUIT_ITEM_ID: &str = "quit";
 
 // TODO: makes more sense if the option is around the whole state instead of the track.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
     track: Option<Track>,
     playlists: Vec<(Playlist, bool)>,
@@ -633,7 +634,7 @@ fn get_new_state(prev_state: &State, force_full_fetch: bool) -> Result<State, St
         }
         playlist_map
     } else {
-        Vec::new()
+        prev_state.playlists.clone()
     };
 
     Ok(State {
@@ -685,7 +686,10 @@ async fn main() {
     let mtm = MainThreadMarker::new().expect("Plex Menu must run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    tokio::spawn(async {
+    let ui_state_master = Arc::new(Mutex::new(None::<State>));
+    let ui_state_for_menu = Arc::clone(&ui_state_master);
+    let ui_state_for_tokio = Arc::clone(&ui_state_master);
+    tokio::spawn(async move {
         let mut prev_state = State {
             track: None,
             playlists: Vec::new(),
@@ -701,6 +705,9 @@ async fn main() {
             };
             println!("Time taken to get new state: {:?}", start_time.elapsed());
 
+            if new_state != prev_state {
+                *ui_state_for_tokio.lock().unwrap() = Some(new_state.clone());
+            }
             prev_state = new_state;
             tokio::time::sleep(POLL_INTERVAL).await;
         }
@@ -722,7 +729,23 @@ async fn main() {
             .build()
             .unwrap(),
     ));
+
+    let update_ui = move |state: State| {
+        println!("Updating UI with new state");
+        let menu = build_menu(state).unwrap();
+
+        tray_icon
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .set_menu(Some(Box::new(menu)));
+    };
+
     let timer_block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+        if let Some(state) = ui_state_for_menu.lock().unwrap().take() {
+            update_ui(state);
+        }
+
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event {
                 MenuEvent { id } if id.0.starts_with("rating:") => {
@@ -736,23 +759,6 @@ async fn main() {
                 }
                 MenuEvent { id } => {
                     println!("Unhandled MenuEvent: {:?}", id);
-                    let menu = build_menu(State {
-                        track: Some(Track {
-                            rating_key: "key".to_string(),
-                            title: "title".to_string(),
-                            artist: "artist".to_string(),
-                            album: "album".to_string(),
-                            user_rating: Some(3),
-                        }),
-                        playlists: Vec::new(),
-                    })
-                    .unwrap();
-
-                    tray_icon
-                        .borrow()
-                        .as_ref()
-                        .unwrap()
-                        .set_menu(Some(Box::new(menu)));
                 }
             }
         }
