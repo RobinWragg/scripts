@@ -269,10 +269,21 @@ mod api {
         DEFAULT_SERVER_URL, Playlist, PlexConfig, PlexPlaylistKey, PlexTrackKey, Track,
         find_env_path, parse_dotenv,
     };
+    use anyhow::Context;
     use curl::easy::{Easy, List};
+    use indexmap::IndexMap;
     use serde_json::Value;
     use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
+
+    type PlaylistTrackCache = IndexMap<(String, String), bool>;
+
+    static PLAYLIST_TRACK_CACHE: OnceLock<Mutex<PlaylistTrackCache>> = OnceLock::new();
+
+    fn playlist_track_cache() -> &'static Mutex<PlaylistTrackCache> {
+        PLAYLIST_TRACK_CACHE.get_or_init(|| Mutex::new(PlaylistTrackCache::new()))
+    }
 
     fn load_plex_config() -> PlexConfig {
         let mut config = PlexConfig {
@@ -331,32 +342,49 @@ mod api {
         let url = format!("{}{}", config.server_url, path);
         let mut easy = Easy::new();
         easy.url(&url)?;
-        easy.custom_request(method)?;
-        easy.follow_location(true)?;
-        easy.timeout(Duration::from_secs(4))?;
-        easy.useragent("Plex Menu/1.0")?;
+        easy.custom_request(method)
+            .context("Failed to set custom request")?;
+        easy.follow_location(true)
+            .context("Failed to set follow location")?;
+        easy.timeout(Duration::from_secs(4))
+            .context("Failed to set timeout")?;
+        easy.useragent("Plex Menu/1.0")
+            .context("Failed to set user agent")?;
 
         let mut headers = List::new();
-        headers.append("Accept: application/json")?;
-        headers.append("X-Plex-Client-Identifier: com.robinwragg.plex-menu")?;
+        headers
+            .append("Accept: application/json")
+            .context("Failed to append Accept header")?;
+        headers
+            .append("X-Plex-Client-Identifier: com.robinwragg.plex-menu")
+            .context("Failed to append X-Plex-Client-Identifier header")?;
         if let Some(token) = &config.token {
-            headers.append(&format!("X-Plex-Token: {token}"))?;
+            headers
+                .append(&format!("X-Plex-Token: {token}"))
+                .context("Failed to append X-Plex-Token header")?;
         }
-        easy.http_headers(headers)?;
+        easy.http_headers(headers)
+            .context("Failed to set HTTP headers")?;
 
         let mut response = Vec::new();
         {
             let mut transfer = easy.transfer();
-            transfer.write_function(|data| {
-                response.extend_from_slice(data);
-                Ok(data.len())
-            })?;
-            transfer.perform()?;
+            transfer
+                .write_function(|data| {
+                    response.extend_from_slice(data);
+                    Ok(data.len())
+                })
+                .context("Failed to write to transfer")?;
+            transfer
+                .perform()
+                .context("Failed to perform HTTP transfer")?;
         }
 
-        let status = easy.response_code()?;
+        let status = easy
+            .response_code()
+            .context("Failed to get response code")?;
         if !(200..300).contains(&status) {
-            return Err(anyhow::anyhow!("Plex returned HTTP {status}"));
+            return Err(anyhow::anyhow!("Plex returned HTTP {status} on {url}"));
         }
 
         Ok(response)
@@ -444,9 +472,53 @@ mod api {
         track_key: &str,
         playlist_key: &str,
     ) -> anyhow::Result<bool> {
+        let track_key = track_key.trim();
+        let playlist_key = playlist_key.trim();
+        let cache_key = (track_key.to_owned(), playlist_key.to_owned());
+
+        {
+            let cache = playlist_track_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cached = cache.get(&cache_key).copied();
+            if let Some(contains_track) = cached {
+                return Ok(contains_track);
+            }
+        }
+
+        println!(
+            "Cache miss for track '{}' in playlist '{}'",
+            track_key, playlist_key
+        );
+        let contains_track = playlist_contains_track(track_key, playlist_key)?;
+
+        let mut cache = playlist_track_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(cache_key, contains_track);
+
+        Ok(contains_track)
     }
 
-    fn playlist_contains_track(track_key: &str, playlist_key: &str) -> anyhow::Result<bool> {
+    pub fn delete_oldest_playlist_cache_entry() {
+        let mut cache = playlist_track_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if !cache.is_empty() {
+            cache.shift_remove_index(0);
+        }
+    }
+
+    pub fn delete_entire_playlist_cache() {
+        let mut cache = playlist_track_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        cache.clear();
+    }
+
+    fn playlist_item_id(track_key: &str, playlist_key: &str) -> anyhow::Result<Option<String>> {
         let items = plex_get_json(&format!(
             "/playlists/{}/items",
             percent_encode(playlist_key)
@@ -457,35 +529,46 @@ mod api {
             if track_key == track_from_playlist.rating_key {
                 let item_id = string_field(playlist_track, "playlistItemID");
                 if !item_id.is_empty() {
-                    return Ok(true);
+                    return Ok(Some(item_id));
                 }
             }
         }
 
-        Ok(false)
+        Ok(None)
     }
 
-    fn toggle_playlist_membership(
+    fn playlist_contains_track(track_key: &str, playlist_key: &str) -> anyhow::Result<bool> {
+        Ok(playlist_item_id(track_key, playlist_key)?.is_some())
+    }
+
+    pub fn toggle_playlist_membership(
         track: impl PlexTrackKey,
         playlist: impl PlexPlaylistKey,
     ) -> anyhow::Result<bool> {
         let track_key = track.plex_track_key();
         let playlist_key = playlist.plex_playlist_key();
 
-        let contains_track = playlist_contains_track(&track_key, &playlist_key)?;
+        let playlist_item_id =
+            playlist_item_id(&track_key, &playlist_key).context("Failed to find playlist item")?;
 
-        if contains_track {
+        if let Some(playlist_item_id) = playlist_item_id {
+            println!(
+                "Removing track {} (playlist item {}) from playlist {}",
+                track_key, playlist_item_id, playlist_key
+            );
             plex_request(
                 &load_plex_config(),
                 &format!(
                     "/playlists/{}/items/{}",
                     percent_encode(&playlist_key),
-                    percent_encode(&track_key)
+                    percent_encode(&playlist_item_id)
                 ),
                 "DELETE",
-            )?;
+            )
+            .context("Failed when calling plex_request to delete playlist item")?;
             Ok(false)
         } else {
+            println!("Adding track {} to playlist {}", track_key, playlist_key);
             let machine_identifier = plex_get_json("/identity")
                 .ok()
                 .and_then(|identity| {
@@ -506,7 +589,8 @@ mod api {
                     percent_encode(&uri)
                 ),
                 "PUT",
-            )?;
+            )
+            .context("Failed when calling plex_request to add playlist item")?;
             Ok(true)
         }
     }
@@ -562,19 +646,12 @@ mod api {
             return Ok(None);
         }
 
-        // println!(
-        //     "Player state: {:?}",
-        //     sessions[0]["Player"]["state"].as_str()
-        // );
-
         let track = track_from_metadata(sessions[0]);
         Ok(Some(track))
     }
 
     pub fn get_playlists() -> anyhow::Result<Vec<Playlist>> {
         let playlists = plex_get_json("/playlists?playlistType=audio")?;
-
-        println!("Playlists JSON: {}", playlists.to_string());
 
         let mut result = Vec::new();
         for playlist in metadata_array(&playlists) {
@@ -602,31 +679,28 @@ struct State {
     playlists: Vec<(Playlist, bool)>,
 }
 
-fn get_new_state(prev_state: &Option<State>) -> anyhow::Result<Option<State>> {
+fn get_new_state() -> anyhow::Result<Option<State>> {
     let playing_track = if let Some(track) = api::get_current_track()? {
         track
     } else {
         return Ok(None);
     };
 
-    if Some(playing_track.clone()) != prev_state.clone().map(|s| s.track) {
-        // Playlists
-        let mut playlists_state = Vec::new();
-        let playlists = api::get_playlists()?;
-        println!("{} playlists found", playlists.len());
-        for p in playlists {
-            let contains =
-                api::playlist_contains_track_cached(&playing_track.rating_key, &p.rating_key)?;
-            playlists_state.push((p, contains));
-        }
-        delete_oldest_playlist_track_cache();
-        Ok(Some(State {
-            track: playing_track,
-            playlists: playlists_state,
-        }))
-    } else {
-        Ok(prev_state.clone())
+    // Playlists
+    let mut playlists_state = Vec::new();
+    let playlists = api::get_playlists()?;
+    for p in playlists {
+        let contains =
+            api::playlist_contains_track_cached(&playing_track.rating_key, &p.rating_key)?;
+        playlists_state.push((p, contains));
     }
+
+    api::delete_oldest_playlist_cache_entry();
+
+    Ok(Some(State {
+        track: playing_track,
+        playlists: playlists_state,
+    }))
 }
 
 fn build_menu(state: Option<State>) -> Result<Menu> {
@@ -686,14 +760,18 @@ async fn main() {
             tokio::time::sleep(POLL_INTERVAL).await;
 
             let start_time = std::time::Instant::now();
-            let new_state = match get_new_state(&prev_state) {
+            let new_state = match get_new_state() {
                 Ok(state) => state,
                 Err(err) => {
                     eprintln!("Error getting new state: {}", err);
                     continue;
                 }
             };
-            println!("Time taken to get new state: {:?}", start_time.elapsed());
+
+            println!(
+                "Time taken to get new state: {:.1}s",
+                start_time.elapsed().as_secs_f32()
+            );
 
             if new_state != prev_state {
                 *ui_state_for_tokio.lock().unwrap() = new_state.clone();
@@ -715,27 +793,24 @@ async fn main() {
             .unwrap(),
     ));
 
-    let update_ui = move || {
-        if let Some(state) = ui_state_for_menu.lock().unwrap().take() {
-            println!("Updating UI with new state");
+    let timer_block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+        // update UI
+        if let Some(state) = ui_state_for_menu.lock().unwrap().clone() {
             let track_title = state.track.title.clone();
-            let menu = build_menu(Some(state)).unwrap();
 
             tray_icon
                 .borrow()
                 .as_ref()
                 .unwrap()
                 .set_title(Some(track_title));
+
+            let menu = build_menu(Some(state)).unwrap();
             tray_icon
                 .borrow()
                 .as_ref()
                 .unwrap()
                 .set_menu(Some(Box::new(menu)));
         }
-    };
-
-    let timer_block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-        update_ui();
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event {
@@ -743,7 +818,26 @@ async fn main() {
                     println!("Rating selected: {:?}", id);
                 }
                 MenuEvent { id } if id.0.starts_with("playlist:") => {
-                    println!("Playlist selected: {:?}", id);
+                    let state = ui_state_for_menu.lock().unwrap().clone().unwrap();
+                    let playlist_key = &id.0["playlist:".len()..];
+                    assert!(
+                        state
+                            .playlists
+                            .into_iter()
+                            .find(|p| p.0.rating_key == playlist_key)
+                            .is_some()
+                    );
+                    println!(
+                        "Toggling {} in playlist {}",
+                        state.track.title, playlist_key
+                    );
+                    if let Err(e) = api::toggle_playlist_membership(
+                        state.track.rating_key.clone(),
+                        &id.0["playlist:".len()..],
+                    ) {
+                        panic!("{:?}", e);
+                    }
+                    api::delete_entire_playlist_cache();
                 }
                 MenuEvent { id } if id == "quit" => {
                     app_ref.terminate(None);
@@ -756,6 +850,6 @@ async fn main() {
     });
 
     let _timer =
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.1, true, &timer_block) };
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.5, true, &timer_block) };
     app.run();
 }
