@@ -1,8 +1,10 @@
-use tao::event_loop::{ControlFlow, EventLoop};
-use tao::platform::macos::EventLoopExtMacOS;
-use tray_icon::TrayIconBuilder;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tray_icon::{
+    TrayIconBuilder, TrayIconEvent,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+};
 
+use anyhow::Result;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::PathBuf;
@@ -15,16 +17,21 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use block2::RcBlock;
-use tao::event::{Event, StartCause};
 use tray_icon::menu::{ContextMenu, MenuEvent};
 
 #[cfg(target_os = "macos")]
+use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSFont, NSFontAttributeName, NSImage, NSMenu, NSMenuDidBeginTrackingNotification,
     NSMenuDidEndTrackingNotification, NSStringDrawing,
 };
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSTimer;
 #[cfg(target_os = "macos")]
 use objc2_foundation::{
     NSAttributedStringKey, NSDictionary, NSInteger, NSNotification, NSNotificationCenter, NSSize,
@@ -593,6 +600,7 @@ mod api {
 
 const QUIT_ITEM_ID: &str = "quit";
 
+// TODO: makes more sense if the option is around the whole state instead of the track.
 struct State {
     track: Option<Track>,
     playlists: Vec<(Playlist, bool)>,
@@ -634,11 +642,49 @@ fn get_new_state(prev_state: &State, force_full_fetch: bool) -> Result<State, St
     })
 }
 
+fn build_menu(state: State) -> Result<Menu> {
+    let menu = Menu::new();
+
+    if let Some(track) = &state.track {
+        menu.append_items(&[
+            &MenuItem::with_id("track_title", &track.title, false, None),
+            &MenuItem::with_id("track_artist", &track.artist, false, None),
+            &MenuItem::with_id("track_album", &track.album, false, None),
+            &PredefinedMenuItem::separator(),
+        ])?;
+
+        menu.append(&CheckMenuItem::with_id(
+            "rating:1",
+            "★ (ratings todo)",
+            true,
+            true, // checked
+            None,
+        ))?;
+
+        let mut playlists = state.playlists.clone();
+        playlists.sort_by_key(|p| p.0.name.clone());
+        for playlist in playlists {
+            menu.append(&CheckMenuItem::with_id(
+                &format!("playlist:{}", playlist.0.rating_key),
+                &playlist.0.name,
+                true,
+                playlist.1, // checked
+                None,
+            ))?;
+        }
+    } else {
+        menu.append_items(&[&MenuItem::with_id("no_info", "(no info)", true, None)])?;
+    }
+
+    menu.append(&MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None))?;
+    Ok(menu)
+}
+
 #[tokio::main]
 async fn main() {
-    let mut event_loop = EventLoop::new();
-    event_loop.set_dock_visibility(false);
-
+    let mtm = MainThreadMarker::new().expect("Plex Menu must run on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     tokio::spawn(async {
         let mut prev_state = State {
             track: None,
@@ -660,57 +706,65 @@ async fn main() {
         }
     });
 
-    let song_item = MenuItem::with_id("song", "Song: none", false, None);
-    let artist_item = MenuItem::with_id("artist", "Artist: none", false, None);
-    let album_item = MenuItem::with_id("album", "Album: none", false, None);
-    let status_item = MenuItem::with_id("status", "Status: Connecting", false, None);
-    let unrated_item = CheckMenuItem::with_id("rating:unrated", "-", true, true, None);
-    let one_star_item = CheckMenuItem::with_id("rating:one", "★", true, false, None);
-    let three_star_item = CheckMenuItem::with_id("rating:three", "★★★", true, false, None);
-    let five_star_item = CheckMenuItem::with_id("rating:five", "★★★★★", true, false, None);
-    let playlists_item = MenuItem::with_id("playlists", "Playlists: none", false, None);
     let quit_item = MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None);
+    let menu = build_menu(State {
+        track: None,
+        playlists: Vec::new(),
+    })
+    .unwrap();
 
-    let menu = Menu::new();
-    menu.append_items(&[
-        &song_item,
-        &artist_item,
-        &album_item,
-        &status_item,
-        &PredefinedMenuItem::separator(),
-        &unrated_item,
-        &one_star_item,
-        &three_star_item,
-        &five_star_item,
-        &PredefinedMenuItem::separator(),
-        &playlists_item,
-        &PredefinedMenuItem::separator(),
-        &quit_item,
-    ])
-    .expect("failed to build the Plex Menu menu");
+    let app_ref = app.clone();
+    let tray_menu = RefCell::new(Some(menu));
+    let tray_icon = RefCell::new(None);
+    let timer_block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+        if tray_icon.borrow().is_none() {
+            let menu = tray_menu.borrow_mut().take().unwrap();
+            *tray_icon.borrow_mut() = Some(
+                TrayIconBuilder::new()
+                    .with_menu(Box::new(menu))
+                    .with_title("Plex")
+                    .with_tooltip("Plex Menu")
+                    .build()
+                    .unwrap(),
+            );
+        }
 
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_title("Plex")
-        .with_tooltip("Plex Menu")
-        .build()
-        .expect("failed to create the macOS menu bar item");
-
-    event_loop.run(move |_event, _event_loop, control_flow| {
-        while let Ok(menu_event) = MenuEvent::receiver().try_recv() {
-            match menu_event.id().as_ref() {
-                QUIT_ITEM_ID => {
-                    *control_flow = ControlFlow::Exit;
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            match event {
+                MenuEvent { id } if id.0.starts_with("rating:") => {
+                    println!("Rating selected: {:?}", id);
                 }
-                rating_id if rating_id.starts_with("rating:") => {
-                    unrated_item.set_checked(true);
-                    one_star_item.set_checked(true);
-                    three_star_item.set_checked(true);
-                    five_star_item.set_checked(true);
+                MenuEvent { id } if id.0.starts_with("playlist") => {
+                    println!("Playlist selected: {:?}", id);
                 }
-                playlist_id if playlist_id.starts_with("playlist-toggle:") => {}
-                _ => {}
+                MenuEvent { id } if id == quit_item.id() => {
+                    app_ref.terminate(None);
+                }
+                MenuEvent { id } => {
+                    println!("Unhandled MenuEvent: {:?}", id);
+                    let menu = build_menu(State {
+                        track: Some(Track {
+                            rating_key: "key".to_string(),
+                            title: "title".to_string(),
+                            artist: "artist".to_string(),
+                            album: "album".to_string(),
+                            user_rating: Some(3),
+                        }),
+                        playlists: Vec::new(),
+                    })
+                    .unwrap();
+
+                    if let Some(tray) = tray_icon.borrow().as_ref() {
+                        tray.set_menu(Some(Box::new(menu)));
+                    } else {
+                        *tray_menu.borrow_mut() = Some(menu);
+                    }
+                }
             }
         }
     });
+
+    let _timer =
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.1, true, &timer_block) };
+    app.run();
 }
