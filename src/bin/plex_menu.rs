@@ -42,6 +42,51 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:32400";
 const MENU_BAR_TITLE_MAX_WIDTH: f64 = 150.0;
 
+fn plex_rating_for_menu(menu_rating: u8) -> Option<i16> {
+    match menu_rating {
+        0 => Some(-1),
+        1 => Some(2),
+        3 => Some(6),
+        5 => Some(10),
+        _ => None,
+    }
+}
+
+fn menu_rating_for_plex(plex_rating: Option<u8>) -> Option<u8> {
+    match plex_rating {
+        None | Some(0) => Some(0),
+        Some(2) => Some(1),
+        Some(6) => Some(3),
+        Some(10) => Some(5),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod rating_tests {
+    use super::*;
+
+    #[test]
+    fn maps_menu_ratings_to_plex() {
+        assert_eq!(plex_rating_for_menu(0), Some(-1));
+        assert_eq!(plex_rating_for_menu(1), Some(2));
+        assert_eq!(plex_rating_for_menu(3), Some(6));
+        assert_eq!(plex_rating_for_menu(5), Some(10));
+        assert_eq!(plex_rating_for_menu(2), None);
+        assert_eq!(plex_rating_for_menu(4), None);
+    }
+
+    #[test]
+    fn maps_plex_ratings_to_menu() {
+        assert_eq!(menu_rating_for_plex(None), Some(0));
+        assert_eq!(menu_rating_for_plex(Some(0)), Some(0));
+        assert_eq!(menu_rating_for_plex(Some(2)), Some(1));
+        assert_eq!(menu_rating_for_plex(Some(6)), Some(3));
+        assert_eq!(menu_rating_for_plex(Some(10)), Some(5));
+        assert_eq!(menu_rating_for_plex(Some(8)), None);
+    }
+}
+
 #[derive(Clone, Default)]
 struct PlexConfig {
     server_url: String,
@@ -414,12 +459,16 @@ mod api {
     fn track_from_metadata(value: &Value) -> Track {
         let rating_key = string_field(value, "ratingKey");
         let user_rating = match &value["userRating"] {
-            Value::Number(value) => value.as_f64().map(|rating| rating.round() as u8),
+            Value::Number(value) => value
+                .as_f64()
+                .map(|rating| rating.round().clamp(0.0, 10.0) as u8)
+                .filter(|rating| *rating > 0),
             Value::String(value) => value
                 .trim()
                 .parse::<f64>()
                 .ok()
-                .map(|rating| rating.round() as u8),
+                .map(|rating| rating.round().clamp(0.0, 10.0) as u8)
+                .filter(|rating| *rating > 0),
             _ => None,
         };
 
@@ -595,7 +644,7 @@ mod api {
         }
     }
 
-    fn get_star_rating(track: impl PlexTrackKey) -> anyhow::Result<Option<u8>> {
+    pub fn get_star_rating(track: impl PlexTrackKey) -> anyhow::Result<Option<u8>> {
         let track_key = track.plex_track_key();
         let metadata = plex_get_json(&format!("/library/metadata/{}", percent_encode(&track_key)))?;
 
@@ -604,24 +653,29 @@ mod api {
             .and_then(|item| match &item["userRating"] {
                 Value::Number(value) => value
                     .as_f64()
-                    .map(|rating| rating.round().clamp(0.0, 10.0) as u8),
+                    .map(|rating| rating.round().clamp(0.0, 10.0) as u8)
+                    .filter(|rating| *rating > 0),
                 Value::String(value) => value
                     .trim()
                     .parse::<f64>()
                     .ok()
-                    .map(|rating| rating.round().clamp(0.0, 10.0) as u8),
+                    .map(|rating| rating.round().clamp(0.0, 10.0) as u8)
+                    .filter(|rating| *rating > 0),
                 _ => None,
             }))
     }
 
-    fn set_star_rating(track: impl PlexTrackKey, rating: u8) -> anyhow::Result<()> {
+    pub fn set_star_rating(track: impl PlexTrackKey, rating: i16) -> anyhow::Result<()> {
+        if rating < -1 || rating > 10 {
+            anyhow::bail!("Plex ratings must be -1 or between 0 and 10");
+        }
+
         let config = load_plex_config();
         let track_key = track.plex_track_key();
-        let rating = rating.min(10);
         plex_request(
             &config,
             &format!(
-                "/:/rate?key={}&rating={}",
+                "/:/rate?key={}&identifier=com.plexapp.plugins.library&rating={}",
                 percent_encode(&track_key),
                 rating
             ),
@@ -639,7 +693,10 @@ mod api {
             .collect();
 
         if sessions.len() > 1 {
-            return Err(anyhow::anyhow!("Multiple sessions found for user"));
+            return Err(anyhow::anyhow!(
+                "Multiple sessions found for user: {:?}",
+                sessions
+            ));
         }
 
         if sessions.is_empty() || sessions[0]["type"] != "track" {
@@ -680,11 +737,12 @@ struct State {
 }
 
 fn get_new_state() -> anyhow::Result<Option<State>> {
-    let playing_track = if let Some(track) = api::get_current_track()? {
+    let mut playing_track = if let Some(track) = api::get_current_track()? {
         track
     } else {
         return Ok(None);
     };
+    playing_track.user_rating = api::get_star_rating(&playing_track)?;
 
     // Playlists
     let mut playlists_state = Vec::new();
@@ -707,19 +765,19 @@ fn build_menu(state: Option<State>) -> Result<Menu> {
     let menu = Menu::new();
 
     if let Some(state) = state {
+        let selected_rating = menu_rating_for_plex(state.track.user_rating);
         menu.append_items(&[
             &MenuItem::with_id("track_artist", &state.track.artist, false, None),
             &MenuItem::with_id("track_album", &state.track.album, false, None),
             &PredefinedMenuItem::separator(),
         ])?;
 
-        menu.append(&CheckMenuItem::with_id(
-            "rating:1",
-            "★ (ratings todo)",
-            true,
-            true, // checked
-            None,
-        ))?;
+        menu.append_items(&[
+            &CheckMenuItem::with_id("rating:0", "-", true, selected_rating == Some(0), None),
+            &CheckMenuItem::with_id("rating:1", "★", true, selected_rating == Some(1), None),
+            &CheckMenuItem::with_id("rating:3", "★★★", true, selected_rating == Some(3), None),
+            &CheckMenuItem::with_id("rating:5", "★★★★★", true, selected_rating == Some(5), None),
+        ])?;
 
         menu.append(&PredefinedMenuItem::separator())?;
 
@@ -769,8 +827,8 @@ async fn main() {
             };
 
             println!(
-                "Time taken to get new state: {:.1}s",
-                start_time.elapsed().as_secs_f32()
+                "Time taken to get new state: {}ms",
+                start_time.elapsed().as_millis()
             );
 
             if new_state != prev_state {
@@ -815,7 +873,23 @@ async fn main() {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event {
                 MenuEvent { id } if id.0.starts_with("rating:") => {
-                    println!("Rating selected: {:?}", id);
+                    let state = ui_state_for_menu.lock().unwrap().clone().unwrap();
+                    let menu_rating = id.0["rating:".len()..].parse::<u8>();
+                    let menu_rating = match menu_rating {
+                        Ok(rating) => rating,
+                        Err(error) => {
+                            eprintln!("Invalid rating menu item {:?}: {}", id, error);
+                            continue;
+                        }
+                    };
+                    let Some(plex_rating) = plex_rating_for_menu(menu_rating) else {
+                        eprintln!("Unsupported rating menu item: {:?}", id);
+                        continue;
+                    };
+                    println!("Setting {} rating for {}", menu_rating, state.track.title);
+                    if let Err(error) = api::set_star_rating(&state.track, plex_rating) {
+                        panic!("{:?}", error);
+                    }
                 }
                 MenuEvent { id } if id.0.starts_with("playlist:") => {
                     let state = ui_state_for_menu.lock().unwrap().clone().unwrap();
