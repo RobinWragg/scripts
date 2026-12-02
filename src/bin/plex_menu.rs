@@ -689,7 +689,7 @@ mod api {
         let sessions = metadata_array(&sessions);
         let sessions: Vec<&Value> = sessions
             .iter()
-            .filter(|s| s["User"]["title"] == "robin.9727")
+            .filter(|s| s["Player"]["title"] == "bmo.local")
             .collect();
 
         if sessions.len() > 1 {
